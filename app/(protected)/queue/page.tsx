@@ -1,5 +1,5 @@
 "use client";
-import { audioRtp, type AudioRtp } from "@/lib/dialer/rtp";
+import { audioRtp, microphoneEnergy, type AudioRtp } from "@/lib/dialer/rtp";
 /* eslint-disable react-hooks/set-state-in-effect */
 
 import { addDays, format } from "date-fns";
@@ -9,6 +9,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { sendWebRtcDigit, silenceLocalRingback } from "@/lib/dialer/media";
 import { watchParallelOperatorMedia, type ParallelMediaStatus } from "@/lib/dialer/parallel-media";
+import { MicrophoneCheck } from "@/components/dialer/microphone-check";
 import { ParallelRingCue } from "@/components/dialer/parallel-ring-cue";
 import { ParallelLines } from "@/components/dialer/parallel-lines";
 import { SessionControls } from "@/components/dialer/session-controls";
@@ -149,6 +150,8 @@ type WebRtcCall = {
     telnyxSessionId?: string;
     telnyxLegId?: string;
   };
+  localStream?: MediaStream;
+  setAudioInDevice?: (id: string) => Promise<void>;
   remoteStream?: MediaStream;
   peer?: { instance?: RTCPeerConnection };
   answer: (params?: { video?: boolean }) => Promise<void> | void;
@@ -164,6 +167,7 @@ type WebRtcNotification = {
 };
 
 type TelnyxWebRtcClient = {
+  setAudioSettings: (settings: { micId: string }) => Promise<unknown>;
   remoteElement?: HTMLMediaElement | string;
   connect: () => void;
   disconnect: () => void;
@@ -340,6 +344,8 @@ export default function QueuePage() {
   const [customCallbackAt, setCustomCallbackAt] = useState("");
   const [calling, setCalling] = useState(false);
   const [callMessage, setCallMessage] = useState<string | null>(null);
+  const [microphoneId, setMicrophoneId] = useState("");
+  const microphoneIdRef = useRef("");
   const [webrtcStatus, setWebrtcStatus] = useState("offline");
   const [micPermission, setMicPermission] = useState("unknown");
   const [manualDialState, setManualDialState] = useState<ManualDialUiState | null>(null);
@@ -793,7 +799,7 @@ export default function QueuePage() {
       } else if (["hangup", "destroy", "purge", "done"].includes(call.state ?? "")) {
         webRtcCallRef.current = null;
         parkedOperatorCallIdRef.current = null;
-        setWebrtcStatus("ready");
+        setWebrtcStatus(webRtcReadyRef.current ? "ready" : "offline");
         refreshParallelMediaRef.current();
       }
       return;
@@ -1009,7 +1015,7 @@ export default function QueuePage() {
       setUiCallState("browser_connecting", "Connecting browser softphone...");
       setWebrtcStatus("checking microphone");
       let micStream: MediaStream;
-      try { micStream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+      try { micStream = await navigator.mediaDevices.getUserMedia({ audio: microphoneIdRef.current ? { deviceId: { exact: microphoneIdRef.current } } : true }); }
       catch (error) { setMicPermission("denied"); throw error; }
       micStream.getTracks().forEach((track) => track.stop());
       setMicPermission("granted");
@@ -1031,12 +1037,14 @@ export default function QueuePage() {
       const client = new TelnyxRTC({
         login_token: tokenPayload.loginToken,
         debug: false,
+        mutedMicOnStart: false,
         mediaPermissionsRecovery: {
           enabled: true,
           timeout: 10_000,
         },
       }) as TelnyxWebRtcClient;
 
+      if (microphoneIdRef.current) await client.setAudioSettings({ micId: microphoneIdRef.current });
       client.remoteElement = remoteAudioRef.current ?? "telnyx-remote-audio";
       telnyxClientRef.current = client;
 
@@ -1094,6 +1102,7 @@ export default function QueuePage() {
             webRtcReadyRef.current = false;
             webRtcConnectPromiseRef.current = null;
             setWebrtcStatus("error");
+            setCallMessage("Softphone connection failed. Reconnect before dialing.");
           });
 
         client.connect();
@@ -1793,7 +1802,7 @@ export default function QueuePage() {
           if (!ready && status === "pending" && connected) break;
           const response = await fetch("/api/dial-sessions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({
             action: ready ? "operator_ready" : "heartbeat", sessionId: parallelMediaSessionId,
-            controllerId: sessionStorage.getItem("portive-controller"), ready, callControlId: controlId, media: observed?.monitor.diagnostics(),
+            controllerId: sessionStorage.getItem("portive-controller"), ready, callControlId: controlId ?? undefined, media: observed?.monitor.diagnostics(),
           }) });
           const result = await response.json();
           if (result.session) acceptDialSession(result.session);
@@ -1846,26 +1855,42 @@ export default function QueuePage() {
     if (!audioSessionId || !winnerId) { setParallelAudioMessage(""); return; }
     let disposed = false, sampling = false, reported = false;
     let previous: AudioRtp | null = null;
+    let previousEnergy: number | null = null;
+    let lastVoiceAt = Date.now();
     const started = Date.now();
     async function sample() {
       const peer = webRtcCallRef.current?.peer?.instance, audio = remoteAudioRef.current;
       if (!peer || sampling || disposed) return;
       sampling = true;
       try {
-        const totals = audioRtp(await peer.getStats());
+        const report = await peer.getStats();
+        const totals = audioRtp(report);
+        const energy = microphoneEnergy(report);
+        if (energy !== null && previousEnergy !== null && energy > previousEnergy) lastVoiceAt = Date.now();
+        previousEnergy = energy;
+        let roundTripMs: number | null = null;
+        report.forEach(row => {
+          if (row.type === "candidate-pair" && row.state === "succeeded" && row.nominated && typeof row.currentRoundTripTime === "number") roundTripMs = Math.round(row.currentRoundTripTime * 1000);
+        });
+        const microphone = peer.getSenders().find(sender => sender.track?.kind === "audio")?.track;
+        const microphoneLive = Boolean(microphone && microphone.readyState === "live" && microphone.enabled && !microphone.muted);
         if (disposed) return;
         const receiving = previous !== null && totals.receivedPackets > previous.receivedPackets;
         const sending = previous !== null && totals.sentPackets > previous.sentPackets;
         previous = totals;
         const playing = Boolean(audio && !audio.paused && !audio.muted && audio.volume > 0 && !audio.error);
-        if (receiving && sending && playing) {
-          setParallelAudioMessage("Connected call: audio packets are flowing both ways. Confirm you can hear the other person.");
+        if (!microphoneLive || energy !== null && Date.now() - lastVoiceAt > 8000) {
+          setParallelAudioMessage(!microphoneLive
+            ? "Your call microphone is unavailable or muted. Select a working microphone below."
+            : "No microphone sound detected for 8 seconds. Speak and check the input meter below; if it stays empty, select another microphone or check system mute.");
+        } else if (receiving && sending && playing) {
+          setParallelAudioMessage(`Connected call: audio packets are flowing both ways. Confirm you can hear the other person.${roundTripMs !== null && roundTripMs > 300 ? ` Network delay is high (${roundTripMs} ms round trip); try a stable connection and disable your VPN if enabled.` : ""}`);
           if (!reported) {
             reported = true;
             void fetch(`/api/dial-sessions/${audioSessionId}/telemetry`, {method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({controllerId:sessionStorage.getItem("portive-controller"),attemptId:winnerId,clientAt:Date.now(),event:"operator_audio_available",rtp:totals,playing,connectionState:peer.connectionState})}).catch(() => {});
           }
         } else if (Date.now() - started > 5000) {
-          setParallelAudioMessage(`Connected call audio needs attention: receiving ${receiving ? "yes" : "no"}, sending ${sending ? "yes" : "no"}, speaker playback ${playing ? "active" : "blocked"}. Check your selected speaker/headset.`);
+          setParallelAudioMessage(`Connected call audio needs attention: receiving ${receiving ? "yes" : "no"}, sending ${sending ? "yes" : "no"}, speaker playback ${playing ? "active" : "blocked"}. Check the microphone input meter and your speaker/headset.`);
         }
       } catch { if (!disposed) setParallelAudioMessage("Unable to read call audio statistics. Check the speaker/headset and softphone connection."); }
       finally { sampling = false; }
@@ -1964,7 +1989,7 @@ export default function QueuePage() {
           WebRTC not connected: Telnyx WebRTC credential is not configured for browser-first dialing.
         </p>
       ) : null}
-      {browserFirstFlow && runtimeConfig?.telnyxWebrtcCredentialConfigured && !softphoneReady ? (
+      {browserFirstFlow && runtimeConfig?.telnyxWebrtcCredentialConfigured && !webRtcReadyRef.current ? (
         <p className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-800">
           WebRTC not connected: connect the browser softphone before dialing. Current mic permission: {micPermission}.
         </p>
@@ -2067,7 +2092,7 @@ export default function QueuePage() {
 
                 <div className="flex flex-wrap gap-2">
                   <Button
-                    disabled={callInProgress || calling || (browserFirstFlow ? softphoneReady || webrtcStatus === "registering" : false)}
+                    disabled={callInProgress || calling || (browserFirstFlow ? webRtcReadyRef.current || webrtcStatus === "registering" : false)}
                     loading={webrtcStatus === "checking microphone" || webrtcStatus === "requesting token" || webrtcStatus === "registering"}
                     onClick={() => void connectBrowserSoftphone()}
                     variant="outline"
@@ -2119,6 +2144,18 @@ export default function QueuePage() {
                     Remove lead
                   </Button>
                 </div>
+
+                <MicrophoneCheck deviceId={microphoneId} getCallTrack={() => webRtcCallRef.current?.peer?.instance?.getSenders().find(sender => sender.track?.kind === "audio")?.track ?? null} onSelect={async id => {
+                  const previous = microphoneIdRef.current;
+                  try {
+                    if (telnyxClientRef.current) await telnyxClientRef.current.setAudioSettings({ micId: id || "default" });
+                    if (webRtcCallRef.current?.setAudioInDevice) await webRtcCallRef.current.setAudioInDevice(id || "default");
+                    microphoneIdRef.current = id; setMicrophoneId(id);
+                  } catch (error) {
+                    if (telnyxClientRef.current) await telnyxClientRef.current.setAudioSettings({ micId: previous || "default" }).catch(() => {});
+                    throw error;
+                  }
+                }} />
 
                 <audio
                   autoPlay

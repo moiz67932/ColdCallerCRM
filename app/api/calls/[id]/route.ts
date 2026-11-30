@@ -142,6 +142,9 @@ export async function PATCH(request: NextRequest, context: { params: Promise<{ i
     // A late browser notification must never attach a new provider leg to a
     // historical attempt, even if an older client still has that lead selected.
     if (attempt.endedAt) {
+      // Hangup and the provider's hangup webhook can cross in flight. Ending
+      // an already ended call succeeds without rewriting its final outcome.
+      if (payload.status === "canceled" && !payload.telnyxIds) return NextResponse.json({ attempt, alreadyEnded: true });
       if (payload.telnyxIds || payload.progressState || payload.status) {
         return jsonError("This call attempt has ended; its provider identity cannot be changed", 409);
       }

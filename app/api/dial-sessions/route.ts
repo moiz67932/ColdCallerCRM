@@ -49,6 +49,8 @@ const schema = z.object({
   media: z.object({
     status: z.enum(["pending", "ready", "unavailable"]), connectionState: z.string().max(30),
     playbackSucceeded: z.boolean(), paused: z.boolean(), speakerMuted: z.boolean(),
+    microphoneTracks: z.number().optional(), microphoneEnabled: z.boolean().optional(),
+    microphoneMuted: z.boolean().optional(), microphoneState: z.string().max(30).optional(),
     volume: z.number(), readyState: z.number(), remoteTracks: z.number(), remoteMuted: z.boolean(),
   }).optional(),
   options: z.object({

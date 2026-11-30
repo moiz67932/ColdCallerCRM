@@ -54,6 +54,18 @@ export function watchParallelOperatorMedia(
     losePlayback();
   }
   function playing() { playbackSucceeded = true; check(); }
+  let microphoneTrack: AudioTrack | null = null;
+  let microphoneListeners: Array<() => void> = [];
+  function syncMicrophone() {
+    const next = peer?.getSenders().find(sender => sender.track?.kind === "audio")?.track ?? null;
+    if (next === microphoneTrack) return;
+    microphoneListeners.forEach(remove => remove()); microphoneTrack = next;
+    microphoneListeners = next ? [
+      listen(next, "ended", () => { check(true); }),
+      listen(next, "mute", () => { check(true); }),
+      listen(next, "unmute", () => { check(); }),
+    ] : [];
+  }
   let trackListeners: Array<() => void> = [];
   function syncTracks() {
     trackListeners.forEach(remove => remove());
@@ -77,6 +89,7 @@ export function watchParallelOperatorMedia(
   if (peer) listeners.push(listen(peer, "connectionstatechange", () => {
     check(["failed", "closed", "disconnected"].includes(peer.connectionState));
   }));
+  syncMicrophone();
   syncTracks();
   speaker.srcObject = stream;
   const started = version;
@@ -90,17 +103,22 @@ export function watchParallelOperatorMedia(
     }).catch(() => { if (!disposed && version === started) losePlayback(); });
   } catch { losePlayback(); }
   return {
-    ready: () => check(),
+    ready: () => { syncMicrophone(); return check(); },
     status: () => status,
     diagnostics: () => ({ status, connectionState: peer?.connectionState ?? "unknown",
       playbackSucceeded, paused: speaker.paused, speakerMuted: speaker.muted,
       volume: speaker.volume, readyState: speaker.readyState,
       remoteTracks: stream.getAudioTracks().length,
-      remoteMuted: stream.getAudioTracks().some(t => t.muted) }),
+      remoteMuted: stream.getAudioTracks().some(t => t.muted),
+      microphoneTracks: peer?.getSenders().filter(sender => sender.track?.kind === "audio").length ?? 0,
+      microphoneEnabled: microphoneTrack?.enabled ?? false,
+      microphoneMuted: microphoneTrack?.muted ?? true,
+      microphoneState: microphoneTrack?.readyState ?? "missing" }),
     dispose() {
       disposed = true; version++;
       listeners.forEach(remove => remove());
       trackListeners.forEach(remove => remove());
+      microphoneListeners.forEach(remove => remove());
     },
   };
 }

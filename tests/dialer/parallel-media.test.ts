@@ -128,3 +128,18 @@ test('connected transport cannot hide missing microphone, stopped remote track o
     assert.equal(media.ready(), false, loss); assert.equal(media.status(), 'unavailable'); media.dispose();
   }
 });
+
+test('microphone mute and end revoke readiness immediately and replacement is observed', async () => {
+  const f = fixture(), peer = new Peer(); peer.connect();
+  const media = watchParallelOperatorMedia(f.speaker, f.stream, s => f.statuses.push(s), peer);
+  await settled(); assert.equal(media.ready(), true);
+  peer.microphone.muted = true; peer.microphone.dispatchEvent(new Event('mute'));
+  assert.equal(media.status(), 'unavailable');
+  assert.equal(media.diagnostics().microphoneMuted, true);
+  peer.microphone = Object.assign(new Track(), {kind:'audio'});
+  assert.equal(media.ready(), true);
+  assert.equal(media.diagnostics().microphoneState, 'live');
+  peer.microphone.readyState = 'ended'; peer.microphone.dispatchEvent(new Event('ended'));
+  assert.equal(media.status(), 'unavailable');
+  media.dispose();
+});

@@ -9,3 +9,15 @@ export function audioRtp(report: RTCStatsReport): AudioRtp {
   });
   return result;
 }
+
+// Audio RTP may contain only silence. Track capture energy separately from
+// packet counters so a working transport cannot hide an empty microphone.
+export function microphoneEnergy(report: RTCStatsReport): number | null {
+  let energy: number | null = null;
+  report.forEach(row => {
+    if (row.type === "media-source" && row.kind === "audio" && typeof row.totalAudioEnergy === "number") {
+      energy = (energy ?? 0) + row.totalAudioEnergy;
+    }
+  });
+  return energy;
+}
